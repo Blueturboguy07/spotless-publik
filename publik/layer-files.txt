@@ -2,6 +2,7 @@
 .github/workflows/publik-linux-check.yml
 .github/workflows/publik-sync.yml
 .github/workflows/publik-windows-check.yml
+.github/workflows/release-ios.yml
 .github/workflows/release-mac.yml
 android/app/build.gradle.kts
 android/app/src/main/java/app/spotless/app/Updater.kt
@@ -28,6 +29,7 @@ publik/rust/src/lib.rs
 publik/set-version.py
 publik/sync.sh
 README.md
+scripts/ci/altstore-source.rb
 site/index.html
 site/privacy.html
 src-tauri/Cargo.toml
