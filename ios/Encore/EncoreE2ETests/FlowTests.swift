@@ -321,6 +321,47 @@ final class FlowTests: E2ECase {
         XCTAssertEqual(state.id, s0.id, "the playing song keeps playing")
     }
 
+    // MARK: 08b shuffle takes the whole album, the songs above the playing one too (#7)
+
+    func test08b_ShuffleWholeAlbum() {
+        // Daft Punk, Random Access Memories
+        launch(reset: true, deeplink: "encore://album/MPREb_K8qWMWVqXGi")
+        XCTAssertTrue(trackRow(3).waitForExistence(timeout: 30), "album tracks load")
+        tap(trackRow(3), "fourth song")
+        // The order is what counts here: YouTube refusing one song's audio must not fail it.
+        let plain = waitState("the album from its fourth song") { $0.qi == 3 && $0.q.count > 8 }
+        XCTAssertFalse(plain.shuffle, "starts in order")
+        let album = Set(plain.q)
+        XCTAssertEqual(album.count, plain.q.count)
+        XCTAssertGreaterThan(album.count, 8, "a whole album")
+        XCTAssertEqual(plain.qi, 3)
+
+        // Shuffle on: the three songs above it join what is still to come.
+        openNowPlaying()
+        tap(el("np-shuffle"), "shuffle")
+        let on = waitState("shuffle on") { $0.shuffle }
+        XCTAssertEqual(on.id, plain.id, "the song plays on")
+        XCTAssertEqual(Set(on.q[on.qi...]), album, "every song of the album is still to come (\(on.qi): \(on.qt))")
+        closeNowPlaying()
+
+        // Another row: shuffle stays on, every other song still to come.
+        tap(trackRow(2), "third song")
+        let row = waitState("third song plays") { $0.id == plain.q[2] }
+        XCTAssertTrue(row.shuffle, "shuffle stays on")
+        XCTAssertEqual(Set(row.q[row.qi...]), album, "every song of the album is still to come (\(row.qi): \(row.qt))")
+        XCTAssertEqual(row.q.count, album.count, "none twice")
+
+        // Off: the album's order is back and the song plays on.
+        openNowPlaying()
+        let sh = el("np-shuffle")
+        tap(sh, "shuffle button")
+        pause(2)
+        if state.shuffle { tap(sh, "shuffle off") }   // an own collection passes through Smart Shuffle
+        let off = waitState("shuffle off") { !$0.shuffle }
+        XCTAssertEqual(off.id, row.id, "the song plays on")
+        XCTAssertEqual(off.q, plain.q, "the album's own order")
+    }
+
     // MARK: 08 shuffle / repeat / smart shuffle
 
     func test08_ShuffleRepeatSmartShuffle() {

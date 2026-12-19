@@ -8,6 +8,7 @@
 //! pre-shuffle snapshot, so turning shuffle off drops them on its own.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use innertube::SongItem;
@@ -32,6 +33,8 @@ pub struct SmartShuffle {
 }
 
 static STATE: Mutex<Option<SmartShuffle>> = Mutex::new(None);
+/// Counts calls of [`set`]: one still fetching suggestions gives way to a newer one.
+static TURN: AtomicU64 = AtomicU64::new(0);
 
 /// Smart Shuffle works in playlists you own: local ones and Liked Songs.
 pub fn eligible(source_id: Option<&str>) -> bool {
@@ -80,6 +83,7 @@ pub fn pick(recs: Vec<SongItem>, queued: &HashSet<String>, n: usize) -> Vec<Song
 /// Turn Smart Shuffle on or off for what is playing. On: shuffle goes on too and the suggestions
 /// go in. Off: the suggestions come out and shuffle goes off (the button's next state is "off").
 pub async fn set(state: &Arc<AppState>, on: bool) -> Result<SmartShuffle, String> {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
     let prev = current(&state.db);
     if !prev.rec_ids.is_empty() {
         let ids: HashSet<String> = prev.rec_ids.iter().cloned().collect();
@@ -104,6 +108,14 @@ pub async fn set(state: &Arc<AppState>, on: bool) -> Result<SmartShuffle, String
     let recs = super::recs::playlist_recommendations(state, &source_id, n + 5, 0)
         .await
         .unwrap_or_default();
+    // Switched off, set again or another queue while we fetched: these suggestions are not for it.
+    let (playing, _, _) = state.queue_source().await;
+    if TURN.load(Ordering::SeqCst) != turn
+        || playing.as_deref() != Some(source_id.as_str())
+        || !state.shuffle_is_on().await
+    {
+        return Ok(current(&state.db));
+    }
     let queued: HashSet<String> = {
         let snap = state.queue_snapshot().await;
         snap.get("items")
@@ -125,6 +137,22 @@ pub async fn set(state: &Arc<AppState>, on: bool) -> Result<SmartShuffle, String
         state,
         SmartShuffle { on: true, source_id: Some(source_id), rec_ids: ids.into_iter().take(put).collect() },
     ))
+}
+
+/// The playlist under Smart Shuffle was started again from one of its songs: the mode stays on, so
+/// the new queue gets its suggestions. In the background: the song doesn't wait for them.
+pub fn refill(state: &Arc<AppState>) {
+    if !current(&state.db).on {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Only while that playlist is still what plays (the queue can move on before this runs).
+        let (source_id, _, _) = state.queue_source().await;
+        if source_id.is_some() && source_id == current(&state.db).source_id {
+            let _ = set(&state, true).await;
+        }
+    });
 }
 
 /// The user removed one suggestion: out of the queue, and a "not for me" signal for taste.

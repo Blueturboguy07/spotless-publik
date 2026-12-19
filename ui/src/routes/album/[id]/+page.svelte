@@ -9,7 +9,7 @@
 	import { goto } from '$app/navigation';
 	import { SvelteSet } from 'svelte/reactivity';
 	import * as api from '$lib/api';
-	import type { AlbumPage, BrowseItem, SkipReason } from '$lib/api';
+	import type { AlbumPage, BrowseItem, SkipReason, SongItem } from '$lib/api';
 	import {
 		ActionBar,
 		Card,
@@ -155,7 +155,13 @@
 		const playable = rows.map((s, i) => [s, i] as const).filter(([s]) => !s.unavailable);
 		if (!playable.length) return;
 		const start = shuffleOn ? playable[Math.floor(Math.random() * playable.length)][1] : playable[0][1];
-		actions.playTracks(rows, start, ctx, shuffleOn || undefined, album?.continuation);
+		playFrom(rows, start);
+	}
+
+	/** Play `list` from `start`, with the page's Shuffle as it shows: the Play button and a row alike. */
+	function playFrom(list: SongItem[], start: number) {
+		const more = query.trim() ? undefined : album?.continuation;
+		actions.playTracks(list, start, ctx, shuffleOn || undefined, more);
 	}
 
 	function toggleShuffle() {
@@ -233,6 +239,7 @@
 				tracks={shown}
 				variant="album"
 				context={ctx}
+				onPlay={playFrom}
 				menuContext={{ albumId: id, artistId: album.artistId }}
 				stickyTop={64}
 				bleed="var(--content-spacing)"

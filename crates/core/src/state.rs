@@ -1606,12 +1606,14 @@ impl AppState {
         let sticky = self.sticky_shuffle();
         let position = self.current_position();
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let epoch = {
+        let (epoch, same_context) = {
             let mut q = self.queue.lock().await;
             // Explicitly requested by a page Shuffle button, or already on and set to stick
             // across queues (issue #117: off by default, so an album opened while shuffle is on
-            // plays in order).
-            let keep_shuffled = shuffle || (sticky && q.shuffle_orig.is_some());
+            // plays in order). A song picked in the playlist that is already playing shuffled is
+            // still that playlist: shuffle stays on.
+            let same_context = same_shuffled_context(&q, source_id.as_deref());
+            let keep_shuffled = shuffle || same_context || (sticky && q.shuffle_orig.is_some());
             // ── stream: podcast-upnext ── an episode's queue is in listening order, never shuffled.
             let keep_shuffled = keep_shuffled
                 && !start.and_then(|i| items.get(i)).is_some_and(crate::podcasts::is_episode_item);
@@ -1638,7 +1640,7 @@ impl AppState {
             q.hydrating = None; // a `play_song` radio still in flight is for a queue that's gone
             let whole = self.shuffle_whole_queue();
             arrange_new_context(&mut q, keep_shuffled, whole, carried);
-            q.epoch
+            (q.epoch, same_context && keep_shuffled)
         };
         // start_current emits now-playing + queue + persists; prime the gapless lookahead after.
         if self.start_current(gen).await {
@@ -1647,6 +1649,10 @@ impl AppState {
         if let Some(token) = continuation {
             let me = self.clone();
             tokio::spawn(async move { me.fill_playlist(epoch, gen, token, Fill::Playing).await });
+        }
+        // The same playlist again under Smart Shuffle: the new queue has no suggestions in it yet.
+        if same_context {
+            crate::smart::smartshuffle::refill(self);
         }
     }
 
@@ -4390,8 +4396,9 @@ impl AppState {
         Ok(())
     }
 
-    /// Toggle shuffle on the current queue. ON: snapshot the order, then Fisher–Yates only the
-    /// *upcoming* items. OFF: restore the snapshot, keeping the playing track, minus anything the
+    /// Toggle shuffle on the current queue. ON: snapshot the order, put the playlist's rows above
+    /// the playing one back in the pool ([`pool_earlier`]), then Fisher–Yates the *upcoming*
+    /// items. OFF: restore the snapshot, keeping the playing track, minus anything the
     /// shuffle already played (see [`unshuffled`]). Guests: host-only hint.
     /// ponytail: OFF restores from the snapshot — tracks added while shuffled are dropped from the
     /// restored order (still playing/played fine; snapshot semantics).
@@ -4405,6 +4412,7 @@ impl AppState {
                 unshuffle_queue(&mut q);
             } else {
                 q.shuffle_orig = Some(q.items.clone());
+                pool_earlier(&mut q);
                 let current = q.current;
                 shuffle_upcoming(&mut q.items, current, self.shuffle_whole_queue());
             }
@@ -5219,6 +5227,29 @@ fn arrange_new_context(
     }
 }
 
+/// Is `source_id` the playlist/album that is playing shuffled right now?
+fn same_shuffled_context(q: &QueueState, source_id: Option<&str>) -> bool {
+    q.shuffle_orig.is_some() && source_id.is_some() && q.source_id.as_deref() == source_id
+}
+
+/// Shuffle turned on mid-playlist draws from the whole playlist, as in Spotify: the rows above the
+/// playing one move behind it, for [`shuffle_upcoming`] to mix in. Without this a playlist started
+/// at song 10 never plays songs 1-9. Manual adds and autoplay rows already passed are not part of
+/// the playlist: they stay behind the playing track as history.
+fn pool_earlier(q: &mut QueueState) {
+    if q.current >= q.items.len() {
+        return;
+    }
+    let rest = q.items.split_off(q.current);
+    let (history, earlier): (Vec<_>, Vec<_>) = std::mem::take(&mut q.items)
+        .into_iter()
+        .partition(|i| i.queued || i.queued_end || i.autoplay);
+    q.current = history.len();
+    q.items = history;
+    q.items.extend(rest);
+    q.items.extend(earlier);
+}
+
 /// Shuffle off: restore the snapshot around the playing track, keep the live manual queue right
 /// after it, and drop from what's upcoming anything the shuffle already played.
 fn unshuffle_queue(q: &mut QueueState) {
@@ -5796,7 +5827,8 @@ mod tests {
         drop_duplicates, enqueue_at, format_duration, freshen, get_url, guest_insert_index,
         history_threshold, is_mix, loudness_gain, merge_radio, next_index, parse_duration_ms,
         persist_fingerprint, playlist_context, prefer_version, prev_track_title, put_url,
-        queue_fingerprint, radio_seed_for, radio_title, retain_upcoming, shuffle_new_queue,
+        queue_fingerprint, radio_seed_for, radio_title, retain_upcoming, pool_earlier, same_shuffled_context,
+        shuffle_new_queue,
         shuffle_upcoming, splice_radio_into, swap_version, trim_played, twin_position, unshuffled,
         upcoming_queued, QueueState, RepeatMode, VideoUrls, KEEP_PLAYED, LOCAL_PLAYLIST_PREFIX,
         MAX_BOOST_DB,
@@ -6747,6 +6779,74 @@ mod tests {
         let mut want = ids.clone();
         want.sort();
         assert_eq!(got, want);
+    }
+
+    /// Shuffle turned on at song 4 of 10: songs 1-3 are in the mix, the playing song stays the
+    /// playing song, Play next stays next, autoplay stays last, and shuffle off restores the order.
+    #[test]
+    fn shuffle_on_mid_playlist_pools_the_songs_above() {
+        let next = innertube::SongItem { queued: true, ..song("next", None) };
+        let auto = innertube::SongItem { autoplay: true, ..song("auto", None) };
+        let played_add = innertube::SongItem { queued: true, ..song("played", None) };
+        let mut items: Vec<_> = (0..10).map(|i| song(&format!("t{i}"), None)).collect();
+        items.insert(4, next);
+        items.insert(0, played_add);
+        items.push(auto);
+        let mut q = QueueState {
+            shuffle_orig: Some(items.clone()),
+            items,
+            current: 4, // t3, behind the add that already played
+            ..QueueState::default()
+        };
+        pool_earlier(&mut q);
+        let cur = q.current;
+        shuffle_upcoming(&mut q.items, cur, false);
+
+        let ids: Vec<_> = q.items.iter().map(|i| i.video_id.clone()).collect();
+        assert_eq!(&ids[..3], ["played", "t3", "next"]);
+        assert_eq!(q.current, 1);
+        assert_eq!(ids.last().unwrap(), "auto");
+        for id in ["t0", "t1", "t2"] {
+            assert!(ids.iter().skip(3).any(|i| i == id), "{id} can still come up");
+        }
+        assert_eq!(ids.len(), 13, "nothing lost, nothing doubled");
+
+        unshuffle_queue(&mut q);
+        assert_eq!(q.items[q.current].video_id, "t3");
+        let order: Vec<_> =
+            q.items.iter().map(|i| i.video_id.as_str()).filter(|i| i.starts_with('t')).collect();
+        assert_eq!(order, ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9"]);
+    }
+
+    /// Nothing above the playing row, and an empty queue: both untouched.
+    #[test]
+    fn pool_earlier_leaves_the_head_and_an_empty_queue_alone() {
+        let mut q = QueueState { items: vec![song("a", None), song("b", None)], ..Default::default() };
+        pool_earlier(&mut q);
+        assert_eq!((q.current, q.items[0].video_id.as_str(), q.items.len()), (0, "a", 2));
+        let mut empty = QueueState::default();
+        pool_earlier(&mut empty);
+        assert!(empty.items.is_empty());
+    }
+
+    /// A row picked in the playlist that plays shuffled keeps shuffle; another playlist, a source
+    /// with no id, or a queue that isn't shuffled doesn't.
+    #[test]
+    fn only_the_playing_shuffled_playlist_is_the_same_context() {
+        let mut q = QueueState {
+            items: vec![song("a", None)],
+            shuffle_orig: Some(vec![song("a", None)]),
+            source_id: Some("PL1".into()),
+            ..Default::default()
+        };
+        assert!(same_shuffled_context(&q, Some("PL1")));
+        assert!(!same_shuffled_context(&q, Some("PL2")));
+        assert!(!same_shuffled_context(&q, None));
+        q.source_id = None;
+        assert!(!same_shuffled_context(&q, None));
+        q.source_id = Some("PL1".into());
+        q.shuffle_orig = None;
+        assert!(!same_shuffled_context(&q, Some("PL1")));
     }
 
     #[test]

@@ -1,3 +1,7 @@
+## Spotless 1.0.6
+
+- Shuffle now plays the whole playlist or album. Before, with Shuffle on, the songs above the one you picked never came up; on Mac, Windows and Linux, double-clicking a song could also ignore Shuffle. Fixed on Mac, Windows, Linux, iPhone and Android. Thanks to JosEtt1512 for the report (#7).
+
 ## Spotless 1.0.5
 
 - Every platform in one release: Mac, Windows, Linux, Android and now iPhone. Spotless for iPhone is the full app; it is not on the App Store, so install `Spotless.ipa` with AltStore, SideStore or Sideloadly (see the README). Add the AltStore source to get updates.

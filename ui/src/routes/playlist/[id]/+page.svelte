@@ -438,10 +438,19 @@
 		const playable = list.map((s, i) => [s, i] as const).filter(([s]) => !s.unavailable);
 		if (!playable.length) return;
 		const start = shuffleOn ? playable[Math.floor(Math.random() * playable.length)][1] : playable[0][1];
+		playFrom(list, start);
+	}
+
+	/** Play `list` from `start`, with the page's Shuffle as it shows: the Play button and a row alike. */
+	function playFrom(list: SongItem[], start: number) {
 		if (isLiked) likedTags.playing = chipLabel;
-		const more = sort || activeChip || enhancedList.length ? undefined : pl?.continuation;
+		// The pages not loaded yet follow in the playlist's own order, so only behind the plain list.
+		const more =
+			sort || activeChip || query.trim() || enhancedList.length ? undefined : pl?.continuation;
+		// Armed before playing; once this playlist plays, the core keeps the mode it is in.
+		const smart = !isThis && pendingSmart;
 		const started = actions.playTracks(list, start, ctx, shuffleOn || undefined, more);
-		if (pendingSmart) void Promise.resolve(started).then(() => api.smartShuffleSet(true)).catch(() => {});
+		if (smart) void Promise.resolve(started).then(() => api.smartShuffleSet(true)).catch(() => {});
 	}
 
 	function toggleShuffle() {
@@ -737,6 +746,7 @@
 					tracks={shown}
 					variant="playlist"
 					context={ctx}
+					onPlay={playFrom}
 					menuContext={{ playlistId: isLiked ? undefined : id, own, onRemove: onRemoved }}
 					stickyTop={64}
 					bleed="var(--content-spacing)"
