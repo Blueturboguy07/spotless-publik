@@ -1,0 +1,99 @@
+# Repro of three publik bug reports against Spotless 1.0.6 (publik edition). Not for upstream.
+name: bugwave-repro
+on:
+  push:
+    branches: ["bugwave/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shuffle-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libmpv-dev libssl-dev libdbus-1-dev pkg-config >/dev/null
+      - uses: Swatinem/rust-cache@v2
+      - name: core test (shuffle pick)
+        run: cargo test -p encore-core --lib shuffle_pick -- --nocapture 2>&1 | tee shuffle.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: shuffle-log, path: shuffle.log }
+
+  youtube-resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: resolve streams (the 1.0.6 innertube fallback chain) and GET the first bytes
+        run: |
+          set +e
+          cargo build -q -p innertube --example resolve
+          for v in dQw4w9WgXcQ kJQP7kiw5Fk 9bZkp7q19f0 fJ9rUzIMcZQ; do
+            for mode in "" "--rustypipe"; do
+              echo "== $v $mode"
+              url="$(timeout 120 target/debug/examples/resolve "$v" $mode 2> err.txt)"
+              cat err.txt | tail -5
+              if [ -n "$url" ]; then
+                code="$(curl -s -o /dev/null -w '%{http_code}' -r 0-65535 "$url")"
+                echo "stream GET -> HTTP $code"
+              else
+                echo "NO URL"
+              fi
+            done
+          done 2>&1 | tee resolve.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: resolve-log, path: resolve.log }
+
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 26, 29]
+    steps:
+      - name: download the published APKs
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir -p apk old
+          gh release download v1.0.6 -R fjenn/spotless-publik -D apk -p 'Spotless-1.0.6-android-*.apk' -p 'Spotless-android.apk'
+          gh release download 'v1.0.5+publik.2' -R fjenn/spotless-publik -D old -p '*universal.apk'
+          ls -la apk old
+      - name: static checks (aapt, apksigner)
+        run: |
+          BT="$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)"
+          {
+          for f in apk/*.apk old/*.apk; do
+            echo "=== $f ($(stat -c %s "$f") bytes)"
+            "$BT/aapt" dump badging "$f" | grep -E "^package:|sdkVersion|targetSdk|native-code|application-label:"
+            "$BT/apksigner" verify --verbose --print-certs "$f" 2>&1 | grep -E "Verifies|Verified using|Signer #1 certificate (DN|SHA-256)|WARNING|ERROR" | grep -v "META-INF" | head -12
+          done
+          } 2>&1 | tee static.log
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            echo "API $(adb shell getprop ro.build.version.sdk) ABIs $(adb shell getprop ro.product.cpu.abilist)" | tee -a install.log
+            echo "--- install universal 1.0.6" | tee -a install.log; adb install apk/Spotless-1.0.6-android-universal.apk 2>&1 | tee -a install.log || true
+            adb uninstall app.spotlessmusic.android.publik 2>&1 | tee -a install.log || true
+            echo "--- install arm64 1.0.6 (wrong ABI for this x86_64 device)" | tee -a install.log; adb install apk/Spotless-1.0.6-android-arm64.apk 2>&1 | tee -a install.log || true
+            echo "--- install 1.0.5+publik.2 universal, then update to 1.0.6 universal" | tee -a install.log; adb install old/*.apk 2>&1 | tee -a install.log || true
+            adb install -r apk/Spotless-1.0.6-android-universal.apk 2>&1 | tee -a install.log || true
+            adb shell dumpsys package app.spotlessmusic.android.publik | grep -E "versionName|versionCode" | head -2 | tee -a install.log || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "apk-api${{ matrix.api }}", path: "*.log" }
